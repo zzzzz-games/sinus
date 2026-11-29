@@ -167,7 +167,7 @@ function poll(){
 
 
 /* ---------- enregistrement ---------- */
-var canRec=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder);
+var canRec=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);
 var starting=false,mr=null,chunks=[],stream=null,rTO=null,cIV=null,rStart=0,recording=false,lastUp=0;
 function blobToUrl(blob){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(String(fr.result))};fr.onerror=rej;fr.readAsDataURL(blob)})}
 function fixMime(u){if(u.indexOf('data:audio/')===0)return u;var p=u.split(',');return 'data:audio/webm;base64,'+p[1]}
@@ -189,31 +189,51 @@ function prune(my){
       fetch(BASE+'/v/'+id+'.json',{method:'DELETE'});fetch(BASE+'/a/'+id+'.json',{method:'DELETE'})});
   }).catch(function(){});
 }
+var pcm=[],rec=false,node=null,mstream=null,setupP=null,TRIM=0.08,FADE=0.015;
+var WK="class C extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice());return true}}registerProcessor('cap',C)";
+function setupMic(){
+  if(mstream&&mstream.active&&node)return Promise.resolve();
+  if(setupP)return setupP;
+  setupP=navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(function(s){
+    mstream=s;var a=ctx();if(a.state==='suspended')a.resume();
+    var src=a.createMediaStreamSource(s),mute=a.createGain();mute.gain.value=0;mute.connect(a.destination);
+    var push=function(d){if(rec)pcm.push(d)};
+    if(a.audioWorklet&&window.AudioWorkletNode){
+      var u=URL.createObjectURL(new Blob([WK],{type:'application/javascript'}));
+      return a.audioWorklet.addModule(u).then(function(){node=new AudioWorkletNode(a,'cap',{numberOfInputs:1,numberOfOutputs:1,channelCount:1,channelCountMode:'explicit'});
+        node.port.onmessage=function(e){push(e.data)};src.connect(node);node.connect(mute)});
+    }
+    node=a.createScriptProcessor(2048,1,1);node.onaudioprocess=function(e){push(new Float32Array(e.inputBuffer.getChannelData(0)))};src.connect(node);node.connect(mute);
+  }).then(function(){setupP=null},function(e){setupP=null;mstream=null;node=null;throw e});
+  return setupP;
+}
+function releaseMic(){try{if(mstream)mstream.getTracks().forEach(function(t){t.stop()})}catch(x){}mstream=null;try{if(node)node.disconnect()}catch(x){}node=null}
 function startRec(){
-  if(starting)return;starting=true;
-  unlock();
-  navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(function(s){
-    starting=false;stream=s;var cand=['audio/webm;codecs=opus','audio/webm','audio/mp4'],m='';
-    for(var i=0;i<cand.length;i++){try{if(MediaRecorder.isTypeSupported(cand[i])){m=cand[i];break}}catch(x){}}
-    var o={audioBitsPerSecond:96000};if(m)o.mimeType=m;
-    try{mr=new MediaRecorder(s,o)}catch(x){try{mr=new MediaRecorder(s)}catch(y){mr=null}}
-    if(!mr){s.getTracks().forEach(function(t){t.stop()});return flash('enregistrement impossible')}
-    chunks=[];mr.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data)};
-    mr.onstop=function(){var b=new Blob(chunks,{type:mr.mimeType||'audio/webm'});if(stream){stream.getTracks().forEach(function(t){t.stop()});stream=null}upload(b)};
-    rStart=Date.now();mr.start();recording=true;btn.classList.add('on');
+  if(starting||recording)return;starting=true;unlock();
+  setupMic().then(function(){
+    starting=false;if(!held)return; // relâché avant que le micro soit prêt (1re autorisation)
+    pcm=[];rStart=Date.now();rec=true;recording=true;btn.classList.add('on');
     rTO=setTimeout(stopRec,VMAX*1000);
-    if(!held)stopRec();
   }).catch(function(){starting=false;held=false;btn.classList.remove('on');lbl.classList.remove('on');flash('micro refusé')});
 }
+function finish(){
+  var a=ctx(),n=0,i,j;pcm.forEach(function(c){n+=c.length});var sr=a.sampleRate,tr=Math.floor(sr*TRIM);
+  if(n-tr<sr*0.15){pcm=[];return flash('rien enregistré')}
+  var N=n-tr,b=a.createBuffer(1,N,sr),d=b.getChannelData(0),k=0,o=0;
+  for(i=0;i<pcm.length;i++){var c=pcm[i];for(j=0;j<c.length;j++){if(k>=tr)d[o++]=c[j];k++}}
+  pcm=[];var f=Math.floor(sr*FADE);for(i=0;i<f&&i<N;i++){var g=i/f;d[i]*=g;d[N-1-i]*=g}
+  var now=Date.now();if(now-lastUp<500)return;lastUp=now;
+  var id='s'+now.toString(36),v={t:now,buf:b,an:null,local:true};voices.clear();voices.set(id,v);play(id,v);
+}
 function stopRec(){
-  if(!recording)return;recording=false;btn.classList.remove('on');
-  clearTimeout(rTO);try{if(mr&&mr.state!=='inactive')mr.stop()}catch(x){}
+  if(!recording)return;recording=false;btn.classList.remove('on');clearTimeout(rTO);
+  setTimeout(function(){rec=false;finish()},40); // laisse arriver les dernières trames
 }
 var held=false;
 function down(e){e.preventDefault();held=true;btn.classList.add('on');lbl.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}if(!recording)startRec()}
 function up(){if(!held)return;held=false;btn.classList.remove('on');lbl.classList.remove('on');stopRec()}
 if(canRec){btn.addEventListener('pointerdown',down);btn.addEventListener('pointerup',up);btn.addEventListener('pointercancel',up);btn.addEventListener('lostpointercapture',up);
-  window.addEventListener('pointerup',up);window.addEventListener('blur',up);document.addEventListener('visibilitychange',function(){if(document.hidden)up()});
+  window.addEventListener('pointerup',up);window.addEventListener('blur',up);document.addEventListener('visibilitychange',function(){if(document.hidden){up();releaseMic()}});
   btn.addEventListener('contextmenu',function(e){e.preventDefault()});btn.addEventListener('touchstart',function(e){e.preventDefault()},{passive:false})}
 window.__held=function(v){held=v};
 
