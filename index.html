@@ -7,6 +7,8 @@
 <style>
   html,body{margin:0;height:100%;background:#000;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
   #rec{position:fixed;left:50%;bottom:9vh;width:96px;height:96px;margin-left:-48px;border-radius:50%;border:0;background:#fff;touch-action:none;cursor:pointer;outline:0;transition:background .12s,transform .12s;-webkit-tap-highlight-color:transparent}
+  #lbl{position:fixed;left:0;right:0;bottom:calc(9vh + 120px);text-align:center;color:#fff;font-size:28px;font-weight:600;letter-spacing:2px;opacity:0;transition:opacity .1s;pointer-events:none}
+  #lbl.on{opacity:1}
   #rec.on{background:#777;transform:scale(.92)}
   #rec.pl{animation:pl 1s ease-in-out infinite}
   #rec.sn{animation:pl .5s ease-in-out infinite;box-shadow:0 0 0 3px #39ff6a}
@@ -14,13 +16,14 @@
 </style>
 </head>
 <body>
+<div id="lbl">Parler</div>
 <button id="rec" aria-label="enregistrer"></button>
 <script>
 (function(){
 "use strict";
 var BASE='https://catharsis-jeu-default-rtdb.firebaseio.com/sinus';
 var VMAX=10, GAP2=0.5, MAXV=8, HOP=0.02, GAPS=1.5;
-var btn=document.getElementById('rec'),lastMsg='';
+var btn=document.getElementById('rec'),lbl=document.getElementById('lbl'),lastMsg='';
 function flash(m){lastMsg=m;try{console.log(m)}catch(x){}}
 var AC=window.AudioContext||window.webkitAudioContext,ac=null;
 function ctx(){if(!ac)ac=new AC();if(ac.state==='suspended')ac.resume();return ac}
@@ -177,15 +180,15 @@ function startRec(){
     rStart=Date.now();mr.start();recording=true;btn.classList.add('on');
     rTO=setTimeout(stopRec,VMAX*1000);
     if(!held)stopRec();
-  }).catch(function(){flash('micro refusé')});
+  }).catch(function(){held=false;btn.classList.remove('on');lbl.classList.remove('on');flash('micro refusé')});
 }
 function stopRec(){
   if(!recording)return;recording=false;btn.classList.remove('on');
   clearTimeout(rTO);try{if(mr&&mr.state!=='inactive')mr.stop()}catch(x){}
 }
 var held=false;
-function down(e){e.preventDefault();if(held)return;held=true;btn.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}startRec()}
-function up(e){if(!held)return;held=false;btn.classList.remove('on');stopRec()}
+function down(e){e.preventDefault();if(held)return;held=true;btn.classList.add('on');lbl.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}startRec()}
+function up(e){if(!held)return;held=false;btn.classList.remove('on');lbl.classList.remove('on');stopRec()}
 if(canRec){btn.addEventListener('pointerdown',down);btn.addEventListener('pointerup',up);btn.addEventListener('pointercancel',up);btn.addEventListener('contextmenu',function(e){e.preventDefault()})}
 window.__held=function(v){held=v};
 
