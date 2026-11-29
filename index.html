@@ -35,32 +35,35 @@ function analyze(buf){
   var x=new Float32Array(n),i,j,p,L;
   for(i=0;i<n;i++){var s=0;for(j=0;j<dec;j++)s+=ch[i*dec+j];x[i]=s/dec}
   // filtre passe-haut simple (retire le ronflement / la composante continue)
-  for(var pass=0;pass<2;pass++){var py=0,px=0;for(i=0;i<n;i++){var cx=x[i];py=0.95*(py+cx-px);px=cx;x[i]=py}}
-  var win=Math.floor(fs*0.04),hopN=Math.floor(fs*HOP);
-  var minL=Math.floor(fs/600),maxL=Math.floor(fs/80),R=[],A=[],C=[];
-  // 1) énergie par trame
-  var pos=[];for(p=0;p+win+maxL<n;p+=hopN){var e=0;for(i=0;i<win;i++)e+=x[p+i]*x[p+i];pos.push(p);R.push(Math.sqrt(e/win))}
+  for(var pass=0;pass<3;pass++){var py=0,px=0;for(i=0;i<n;i++){var cx=x[i];py=0.95*(py+cx-px);px=cx;x[i]=py}}
+  var win=Math.floor(fs*0.046),hopN=Math.floor(fs*HOP);
+  var minL=Math.floor(fs/600),maxL=Math.floor(fs/75),R=[],A=[],pos=[];
+  // trames CENTRÉES sur i*hop : l'indice i correspond exactement au temps i*hop
+  var nF=Math.floor(n/hopN)+1,half=win>>1;
+  for(var k0=0;k0<nF;k0++){var c0=k0*hopN,p0=c0-half;pos.push(p0);var e=0;for(i=0;i<win;i++){var q=p0+i;var v=(q>=0&&q<n)?x[q]:0;e+=v*v}R.push(Math.sqrt(e/win))}
   var sorted=R.slice().sort(function(a,b){return a-b}),peak=sorted.length?sorted[Math.floor(sorted.length*0.95)]:0;
-  var gate=Math.max(0.006,peak*0.12); // seuil absolu ET relatif : le bruit seul ou le silence ne passent pas
-  // 2) candidats de hauteur par trame, avec confiance
-  var F=[],Q=[];
-  for(var k=0;k<pos.length;k++){
-    p=pos[k];var rms=R[k];A.push(peak?Math.min(1,rms/peak):0);
-    if(rms<gate){F.push(0);Q.push(0);continue}
-    var e0=R[k]*R[k]*win,r=new Float32Array(maxL+2);
-    for(L=minL;L<=maxL;L++){var c=0,e2=0;for(i=0;i<win;i++){c+=x[p+i]*x[p+i+L];e2+=x[p+i+L]*x[p+i+L]}r[L]=c/Math.sqrt(e0*e2+1e-12)}
-    var mx=0;for(L=minL;L<=maxL;L++)if(r[L]>mx)mx=r[L];
-    if(mx<0.62){F.push(0);Q.push(0);continue} // pas assez périodique : bruit, souffle
-    // plus petit retard dont le pic est proche du max (évite le saut à l'octave inférieure), pic local requis
-    var bl=0;for(L=minL+1;L<maxL;L++){if(r[L]>=mx*0.88&&r[L]>=r[L-1]&&r[L]>=r[L+1]){bl=L;break}}
+  var gate=Math.max(0.006,peak*0.10); // seuil absolu ET relatif : le bruit seul ou le silence ne passent pas
+  var F=[],Q=[],k;
+  var xp=new Float32Array(n+win+maxL+2+half),off=half;for(i=0;i<n;i++)xp[i+off]=x[i]; // marge de zéros autour
+  var dd=new Float32Array(maxL+2),cm=new Float32Array(maxL+2);
+  for(k=0;k<pos.length;k++){
+    p=pos[k]+off;A.push(peak?Math.min(1,R[k]/peak):0);
+    if(R[k]<gate){F.push(0);Q.push(0);continue}
+    // YIN : fonction de différence, normalisée par la moyenne cumulée
+    var run=0;dd[0]=0;cm[0]=1;
+    for(L=1;L<=maxL;L++){var dv=0;for(i=0;i<win;i++){var df=xp[p+i]-xp[p+i+L];dv+=df*df}dd[L]=dv;run+=dv;cm[L]=run>0?dv*L/run:1}
+    var bl=0;
+    for(L=minL;L<maxL;L++){if(cm[L]<0.15){while(L+1<maxL&&cm[L+1]<cm[L])L++;bl=L;break}}
+    if(!bl){var mn=9,ml=0;for(L=minL;L<maxL;L++)if(cm[L]<mn){mn=cm[L];ml=L}if(mn<0.28)bl=ml} // second chance, plus tolérant
     if(!bl){F.push(0);Q.push(0);continue}
-    var a=r[bl-1],b=r[bl],cc=r[bl+1],d=a-2*b+cc,sh=d?0.5*(a-cc)/d:0;
-    F.push(fs/(bl+sh));Q.push(mx);
+    var a=cm[bl-1],b=cm[bl],cc=cm[bl+1],d=a-2*b+cc,sh=d?0.5*(a-cc)/d:0; // interpolation parabolique
+    if(Math.abs(sh)>1)sh=0;
+    F.push(fs/(bl+sh));Q.push(1-cm[bl]);
   }
   // 3) cohérence octave : un saut d'un facteur ~2 (ou 1/2) par rapport aux voisins est replié
   var med=function(arr){var q=arr.filter(function(v){return v>0}).sort(function(a,b){return a-b});return q.length?q[q.length>>1]:0};
   for(k=0;k<F.length;k++){
-    if(F[k]<=0)continue;var nb=[];for(j=Math.max(0,k-12);j<=Math.min(F.length-1,k+12);j++)if(j!==k&&F[j]>0)nb.push(F[j]);
+    if(F[k]<=0)continue;var nb=[];for(j=Math.max(0,k-5);j<=Math.min(F.length-1,k+5);j++)if(j!==k&&F[j]>0)nb.push(F[j]);
     if(nb.length<3)continue;var m=med(nb);
     if(m>0){var ratio=F[k]/m;
       if(ratio>1.8&&ratio<2.2)F[k]/=2;else if(ratio>0.45&&ratio<0.56)F[k]*=2;
@@ -93,29 +96,39 @@ function pump(){
   var idx=0;if(lastId)for(var i=0;i<list.length;i++)if(list[i][0]===lastId){idx=(i+1)%list.length;break}
   play(list[idx][0],list[idx][1]);
 }
-function play(id,v){
-  var a=ctx();if(stopFn)stopFn();playing=id;
-  var t0=a.currentTime+0.15,an=v.an,len=v.buf.duration;
-  var src=a.createBufferSource();src.buffer=v.buf;
-  var vg=a.createGain();vg.gain.value=0.8;src.connect(vg);vg.connect(a.destination);src.start(t0);
-  var osc=a.createOscillator();osc.type='sine';
-  var og=a.createGain();og.gain.value=0;osc.connect(og);og.connect(a.destination);
-  var ts=t0+len+GAP2,prev=0;
-  osc.frequency.setValueAtTime(220,ts);og.gain.setValueAtTime(0,ts);
+function schedule(a,dest,an,ts){
+  var osc=a.createOscillator();osc.type='sine';var og=a.createGain();og.gain.value=0;osc.connect(og);og.connect(dest);
+  var prev=0;osc.frequency.setValueAtTime(220,ts);og.gain.setValueAtTime(0,ts);
   for(var i=0;i<an.f.length;i++){
     var tt=ts+i*an.hop,f=an.f[i];
     if(f>0){
       if(!prev){osc.frequency.setValueAtTime(f,tt);og.gain.setValueAtTime(0,tt)} // début de segment : on saute à la note sans glisser
-      else osc.frequency.setTargetAtTime(f,tt,0.012);
+      else osc.frequency.linearRampToValueAtTime(f,tt); // interpolation exacte entre trames de 10 ms, sans retard
       og.gain.setTargetAtTime(0.10+0.16*Math.min(1,an.a[i]),tt,0.025);
     }else if(prev)og.gain.setTargetAtTime(0,tt,0.03); // fin de segment : fondu vers le silence
     prev=f>0?f:0;
   }
-  osc.start(ts);osc.stop(ts+len+0.3);
-  stopFn=function(){try{src.stop()}catch(x){}try{osc.stop()}catch(x){}try{og.disconnect();vg.disconnect()}catch(x){}clearTimeout(endT);btn.classList.remove('pl','sn');playing=null;cur=null;stopFn=null};
-  cur={id:id,t0:t0,an:an,dur:len};btn.classList.add('pl');setTimeout(function(){btn.classList.remove('pl');btn.classList.add('sn')},(len+GAP2)*1000);
-  var total=len+GAP2+len+0.4;
-  endT=setTimeout(function(){if(stopFn)stopFn()},total*1000); // une seule fois, pas de boucle
+  osc.start(ts);osc.stop(ts+an.f.length*an.hop+0.3);
+  return {osc:osc,og:og};
+}
+function play(id,v){
+  var a=ctx();if(stopFn)stopFn();playing=id;
+  var len=v.buf.duration,t0=a.currentTime+0.03; // la voix part tout de suite au relâchement
+  var src=a.createBufferSource();src.buffer=v.buf;
+  var vg=a.createGain();vg.gain.value=0.8;src.connect(vg);vg.connect(a.destination);src.start(t0);
+  var osc=null,og=null,tmr=[];
+  stopFn=function(){try{src.stop()}catch(x){}try{if(osc)osc.stop()}catch(x){}try{vg.disconnect();if(og)og.disconnect()}catch(x){}tmr.forEach(clearTimeout);btn.classList.remove('pl','sn');playing=null;cur=null;stopFn=null};
+  btn.classList.add('pl');cur={id:id,t0:t0,dur:len};
+  // l'analyse se fait pendant que la voix joue, le sinus est planifié ensuite
+  tmr.push(setTimeout(function(){
+    if(playing!==id)return;
+    var an=v.an||(v.an=analyze(v.buf));
+    var ts=Math.max(t0+len+GAP2,a.currentTime+0.02);
+    var sch=schedule(a,a.destination,an,ts);osc=sch.osc;og=sch.og;
+    cur.an=an;cur.ts=ts;
+    tmr.push(setTimeout(function(){btn.classList.remove('pl');btn.classList.add('sn')},Math.max(0,(ts-a.currentTime)*1000)));
+    tmr.push(setTimeout(function(){if(stopFn)stopFn()},(ts+len+0.4-a.currentTime)*1000)); // une seule fois, pas de boucle
+  },0));
 }
 function unlock(){
   if(soundOn)return;soundOn=true;ctx();
@@ -132,7 +145,7 @@ function decode(dataUrl){
 }
 function addVoice(id,t,dataUrl,local){
   return decode(dataUrl).then(function(buf){
-    var v=voices.get(id)||{t:t};v.t=t;v.buf=buf;v.an=analyze(buf);v.local=!!local;voices.clear();voices.set(id,v);return v;
+    var v=voices.get(id)||{t:t};v.t=t;v.buf=buf;v.an=null;v.local=!!local;voices.clear();voices.set(id,v);return v;
   });
 }
 function fetchAud(id,t){
@@ -155,7 +168,7 @@ function poll(){
 
 /* ---------- enregistrement ---------- */
 var canRec=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder);
-var mr=null,chunks=[],stream=null,rTO=null,cIV=null,rStart=0,recording=false,lastUp=0;
+var starting=false,mr=null,chunks=[],stream=null,rTO=null,cIV=null,rStart=0,recording=false,lastUp=0;
 function blobToUrl(blob){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(String(fr.result))};fr.onerror=rej;fr.readAsDataURL(blob)})}
 function fixMime(u){if(u.indexOf('data:audio/')===0)return u;var p=u.split(',');return 'data:audio/webm;base64,'+p[1]}
 function upload(blob){
@@ -177,9 +190,10 @@ function prune(my){
   }).catch(function(){});
 }
 function startRec(){
+  if(starting)return;starting=true;
   unlock();
   navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:true}}).then(function(s){
-    stream=s;var cand=['audio/webm;codecs=opus','audio/webm','audio/mp4'],m='';
+    starting=false;stream=s;var cand=['audio/webm;codecs=opus','audio/webm','audio/mp4'],m='';
     for(var i=0;i<cand.length;i++){try{if(MediaRecorder.isTypeSupported(cand[i])){m=cand[i];break}}catch(x){}}
     var o={audioBitsPerSecond:24000};if(m)o.mimeType=m;
     try{mr=new MediaRecorder(s,o)}catch(x){try{mr=new MediaRecorder(s)}catch(y){mr=null}}
@@ -189,19 +203,21 @@ function startRec(){
     rStart=Date.now();mr.start();recording=true;btn.classList.add('on');
     rTO=setTimeout(stopRec,VMAX*1000);
     if(!held)stopRec();
-  }).catch(function(){held=false;btn.classList.remove('on');lbl.classList.remove('on');flash('micro refusé')});
+  }).catch(function(){starting=false;held=false;btn.classList.remove('on');lbl.classList.remove('on');flash('micro refusé')});
 }
 function stopRec(){
   if(!recording)return;recording=false;btn.classList.remove('on');
   clearTimeout(rTO);try{if(mr&&mr.state!=='inactive')mr.stop()}catch(x){}
 }
 var held=false;
-function down(e){e.preventDefault();if(held)return;held=true;btn.classList.add('on');lbl.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}startRec()}
-function up(e){if(!held)return;held=false;btn.classList.remove('on');lbl.classList.remove('on');stopRec()}
-if(canRec){btn.addEventListener('pointerdown',down);btn.addEventListener('pointerup',up);btn.addEventListener('pointercancel',up);btn.addEventListener('contextmenu',function(e){e.preventDefault()})}
+function down(e){e.preventDefault();held=true;btn.classList.add('on');lbl.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}if(!recording)startRec()}
+function up(){if(!held)return;held=false;btn.classList.remove('on');lbl.classList.remove('on');stopRec()}
+if(canRec){btn.addEventListener('pointerdown',down);btn.addEventListener('pointerup',up);btn.addEventListener('pointercancel',up);btn.addEventListener('lostpointercapture',up);
+  window.addEventListener('pointerup',up);window.addEventListener('blur',up);document.addEventListener('visibilitychange',function(){if(document.hidden)up()});
+  btn.addEventListener('contextmenu',function(e){e.preventDefault()});btn.addEventListener('touchstart',function(e){e.preventDefault()},{passive:false})}
 window.__held=function(v){held=v};
 
-window.__sx={analyze:analyze,voices:voices,addVoice:addVoice,upload:upload,play:play,pump:pump,unlock:unlock,
+window.__sx={schedule:schedule,analyze:analyze,voices:voices,addVoice:addVoice,upload:upload,play:play,pump:pump,unlock:unlock,
   state:function(){return {msg:lastMsg,playing:playing,soundOn:soundOn,cur:!!cur,n:voices.size,ac:ac&&ac.state,online:online}},
   prune:prune,poll:poll,ctx:ctx};
 })();
