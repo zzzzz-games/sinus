@@ -192,7 +192,7 @@ function prune(my){
 function startRec(){
   if(starting)return;starting=true;
   unlock();
-  navigator.mediaDevices.getUserMedia({audio:{channelCount:1,sampleRate:{ideal:48000},echoCancellation:true,noiseSuppression:true,autoGainControl:true}}).then(function(s){
+  navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(function(s){
     starting=false;stream=s;var cand=['audio/webm;codecs=opus','audio/webm','audio/mp4'],m='';
     for(var i=0;i<cand.length;i++){try{if(MediaRecorder.isTypeSupported(cand[i])){m=cand[i];break}}catch(x){}}
     var o={audioBitsPerSecond:96000};if(m)o.mimeType=m;
