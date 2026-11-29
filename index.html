@@ -174,7 +174,7 @@ function fixMime(u){if(u.indexOf('data:audio/')===0)return u;var p=u.split(',');
 function upload(blob){
   var now=Date.now();if(now-lastUp<1500)return;lastUp=now;
   if(!blob||!blob.size)return flash('rien enregistré');
-  if(blob.size>44000)return flash('voix trop lourde, réessaie plus court');
+  if(blob.size>600000)return flash('voix trop lourde, réessaie plus court');
   blobToUrl(blob).then(function(u){
     u=fixMime(u);
     var id='s'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);
@@ -192,10 +192,10 @@ function prune(my){
 function startRec(){
   if(starting)return;starting=true;
   unlock();
-  navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:true}}).then(function(s){
+  navigator.mediaDevices.getUserMedia({audio:{channelCount:1,sampleRate:{ideal:48000},echoCancellation:true,noiseSuppression:true,autoGainControl:true}}).then(function(s){
     starting=false;stream=s;var cand=['audio/webm;codecs=opus','audio/webm','audio/mp4'],m='';
     for(var i=0;i<cand.length;i++){try{if(MediaRecorder.isTypeSupported(cand[i])){m=cand[i];break}}catch(x){}}
-    var o={audioBitsPerSecond:24000};if(m)o.mimeType=m;
+    var o={audioBitsPerSecond:96000};if(m)o.mimeType=m;
     try{mr=new MediaRecorder(s,o)}catch(x){try{mr=new MediaRecorder(s)}catch(y){mr=null}}
     if(!mr){s.getTracks().forEach(function(t){t.stop()});return flash('enregistrement impossible')}
     chunks=[];mr.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data)};
