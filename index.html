@@ -67,7 +67,7 @@ function analyze(buf){
 
 /* ---------- voix et lecture ---------- */
 var voices=new Map(); // id -> {t,dur,buf,an,local}
-var playing=null,lastId=null,soundOn=false,cur=null; // cur: {id,t0,an,dur}
+var playing=null,lastId=null,soundOn=false,cur=null,stopFn=null,endT=null; // cur: {id,t0,an,dur}
 function pump(){
   if(!soundOn||playing)return;
   var list=[];voices.forEach(function(v,id){if(v.buf)list.push([id,v])});
@@ -77,7 +77,7 @@ function pump(){
   play(list[idx][0],list[idx][1]);
 }
 function play(id,v){
-  var a=ctx();playing=id;
+  var a=ctx();if(stopFn)stopFn();playing=id;
   var t0=a.currentTime+0.15,an=v.an,len=v.buf.duration;
   var src=a.createBufferSource();src.buffer=v.buf;
   var vg=a.createGain();vg.gain.value=0.8;src.connect(vg);vg.connect(a.destination);src.start(t0);
@@ -93,12 +93,10 @@ function play(id,v){
     }else og.gain.setTargetAtTime(0,tt,0.02);
   }
   osc.start(ts);osc.stop(ts+len+0.3);
+  stopFn=function(){try{src.stop()}catch(x){}try{osc.stop()}catch(x){}try{og.disconnect();vg.disconnect()}catch(x){}clearTimeout(endT);btn.classList.remove('pl','sn');playing=null;cur=null;stopFn=null};
   cur={id:id,t0:t0,an:an,dur:len};btn.classList.add('pl');setTimeout(function(){btn.classList.remove('pl');btn.classList.add('sn')},(len+GAP2)*1000);
   var total=len+GAP2+len+0.4;
-  setTimeout(function(){
-    try{og.disconnect();vg.disconnect()}catch(x){}
-    lastId=id;playing=null;cur=null;btn.classList.remove('pl','sn');setTimeout(pump,GAPS*1000);
-  },total*1000);
+  endT=setTimeout(function(){if(stopFn)stopFn()},total*1000); // une seule fois, pas de boucle
 }
 function unlock(){
   if(soundOn)return;soundOn=true;ctx();
@@ -115,7 +113,7 @@ function decode(dataUrl){
 }
 function addVoice(id,t,dataUrl,local){
   return decode(dataUrl).then(function(buf){
-    var v=voices.get(id)||{t:t};v.t=t;v.buf=buf;v.an=analyze(buf);v.local=!!local;voices.set(id,v);pump();return v;
+    var v=voices.get(id)||{t:t};v.t=t;v.buf=buf;v.an=analyze(buf);v.local=!!local;voices.clear();voices.set(id,v);return v;
   });
 }
 function fetchAud(id,t){
@@ -134,7 +132,7 @@ function poll(){
   }).catch(function(){online=false}).then(function(){
   });
 }
-setInterval(poll,3000);poll();
+
 
 /* ---------- enregistrement ---------- */
 var canRec=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder);
@@ -148,16 +146,8 @@ function upload(blob){
   blobToUrl(blob).then(function(u){
     u=fixMime(u);
     var id='s'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);
-    return addVoice(id,Date.now(),u,true).then(function(v){
-      lastId=null;flash('ta voix, puis ton sinus 🔁');
-      // envoi aux autres
-      var dur=Math.min(12,Math.max(1,Math.round(v.buf.duration)));
-      return fetch(BASE+'/a/'+id+'.json',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(u)}).then(function(r){
-        if(!r.ok)throw 0;
-        return fetch(BASE+'/v/'+id+'.json',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({t:{'.sv':'timestamp'},dur:dur})});
-      }).then(function(r){if(!r.ok)throw 0;prune(id)});
-    });
-  }).catch(function(){flash('envoi raté, mais ta voix joue ici')});
+    return addVoice(id,Date.now(),u,true).then(function(v){play(id,v)});
+  }).catch(function(){flash('lecture impossible')});
 }
 function prune(my){
   fetch(BASE+'/v.json').then(function(r){return r.ok?r.json():null}).then(function(d){
