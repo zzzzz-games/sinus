@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<script src="zzz-audio.js"></script>
+<title>SINUS, ta voix, puis son écho en sinus</title>
+<!-- beta audio v1 : latence interactive, limiteur, volume normalise, deblocage iOS touchend/click, reprise apres veille -->
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  #rec{position:fixed;left:50%;bottom:9vh;width:96px;height:96px;margin-left:-48px;border-radius:50%;border:0;background:#fff;touch-action:none;cursor:pointer;outline:0;transition:background .12s,transform .12s;-webkit-tap-highlight-color:transparent}
+  #lbl{font-family:Arial,Helvetica,sans-serif;position:fixed;left:0;right:0;bottom:calc(9vh + 120px);text-align:center;color:#fff;font-size:28px;font-weight:600;letter-spacing:2px;opacity:0;transition:opacity .1s;pointer-events:none}
+  #lbl.on{opacity:1}
+  #rec.on{background:#777;transform:scale(.92)}
+  #rec.pl{animation:pl 1s ease-in-out infinite}
+  #rec.sn{animation:pl .5s ease-in-out infinite;box-shadow:0 0 0 3px #39ff6a}
+  @keyframes pl{50%{transform:scale(1.07)}}
+</style>
+</head>
+<body>
+<div id="lbl">Parler</div>
+<button id="rec" aria-label="enregistrer"></button>
+<script>
+(function(){
+"use strict";
+var BASE='https://catharsis-jeu-default-rtdb.firebaseio.com/sinus';
+var VMAX=10, GAP2=0.5, MAXV=8, HOP=0.01, GAPS=1.5;
+var btn=document.getElementById('rec'),lbl=document.getElementById('lbl'),lastMsg='';
+function flash(m){lastMsg=m;try{console.log(m)}catch(x){}}
+function ctx(){return ZZA.ctx()}
+function out(){return ZZA.out()}
+
+/* ---------- détection de hauteur (autocorrélation normalisée) ---------- */
+// retourne {hop, f:[Hz ou 0], a:[amplitude 0..1]}
+function analyze(buf){
+  var sr=buf.sampleRate,ch=buf.getChannelData(0),dec=Math.max(1,Math.round(sr/20000)),n=Math.floor(ch.length/dec),fs=sr/dec;
+  var x=new Float32Array(n),i,j,p,L;
+  for(i=0;i<n;i++){var s=0;for(j=0;j<dec;j++)s+=ch[i*dec+j];x[i]=s/dec}
+  // filtre passe-haut simple (retire le ronflement / la composante continue)
+  for(var pass=0;pass<1;pass++){var py=0,px=0;for(i=0;i<n;i++){var cx=x[i];py=0.99*(py+cx-px);px=cx;x[i]=py}}
+  var win=Math.floor(fs*0.046),hopN=Math.floor(fs*HOP);
+  var minL=Math.floor(fs/1500),maxL=Math.floor(fs/75),R=[],A=[],pos=[];
+  // trames CENTRÉES sur i*hop : l'indice i correspond exactement au temps i*hop
+  var nF=Math.floor(n/hopN)+1,half=win>>1;
+  for(var k0=0;k0<nF;k0++){var c0=k0*hopN,p0=c0-half;pos.push(p0);var e=0;for(i=0;i<win;i++){var q=p0+i;var v=(q>=0&&q<n)?x[q]:0;e+=v*v}R.push(Math.sqrt(e/win))}
+  var sorted=R.slice().sort(function(a,b){return a-b}),peak=sorted.length?sorted[Math.floor(sorted.length*0.95)]:0;
+  var gate=Math.max(0.006,peak*0.10); // seuil absolu ET relatif : le bruit seul ou le silence ne passent pas
+  var F=[],Q=[],k;
+  var xp=new Float32Array(n+win+maxL+2+half),off=half;for(i=0;i<n;i++)xp[i+off]=x[i]; // marge de zéros autour
+  var dd=new Float32Array(maxL+2),cm=new Float32Array(maxL+2);
+  for(k=0;k<pos.length;k++){
+    p=pos[k]+off;A.push(peak?Math.min(1,R[k]/peak):0);
+    if(R[k]<gate){F.push(0);Q.push(0);continue}
+    // YIN : fonction de différence, normalisée par la moyenne cumulée
+    var run=0;dd[0]=0;cm[0]=1;
+    for(L=1;L<=maxL;L++){var dv=0;for(i=0;i<win;i++){var df=xp[p+i]-xp[p+i+L];dv+=df*df}dd[L]=dv;run+=dv;cm[L]=run>0?dv*L/run:1}
+    var bl=0;
+    for(L=minL;L<maxL;L++){if(cm[L]<0.15){while(L+1<maxL&&cm[L+1]<cm[L])L++;bl=L;break}}
+    if(!bl){var mn=9,ml=0;for(L=minL;L<maxL;L++)if(cm[L]<mn){mn=cm[L];ml=L}if(mn<0.28)bl=ml} // second chance, plus tolérant
+    if(!bl){F.push(0);Q.push(0);continue}
+    var a=cm[bl-1],b=cm[bl],cc=cm[bl+1],d=a-2*b+cc,sh=d?0.5*(a-cc)/d:0; // interpolation parabolique
+    if(Math.abs(sh)>1)sh=0;
+    F.push(fs/(bl+sh));Q.push(1-cm[bl]);
+  }
+  // 3) cohérence octave : un saut d'un facteur ~2 (ou 1/2) par rapport aux voisins est replié
+  var med=function(arr){var q=arr.filter(function(v){return v>0}).sort(function(a,b){return a-b});return q.length?q[q.length>>1]:0};
+  for(k=0;k<F.length;k++){
+    if(F[k]<=0)continue;var nb=[];for(j=Math.max(0,k-5);j<=Math.min(F.length-1,k+5);j++)if(j!==k&&F[j]>0)nb.push(F[j]);
+    if(nb.length<3)continue;var m=med(nb);
+    if(m>0){var ratio=F[k]/m;
+      if(ratio>1.8&&ratio<2.2)F[k]/=2;else if(ratio>0.45&&ratio<0.56)F[k]*=2;
+      else if(ratio>1.6||ratio<0.62)F[k]=0; // valeur aberrante isolée : on l'ignore
+    }
+  }
+  // 4) filtre médian sur 7 trames (voisins voisés seulement)
+  var O=F.slice();
+  for(k=0;k<F.length;k++){if(F[k]<=0)continue;var w=[];for(j=Math.max(0,k-2);j<=Math.min(F.length-1,k+2);j++)if(F[j]>0)w.push(F[j]);O[k]=w.length>=3?med(w):0}
+  // 5) enlever les segments voisés trop courts (< 100 ms), combler les petits trous (< 60 ms)
+  var minRun=10,maxGap=6;
+  for(k=0;k<O.length;){if(O[k]>0){j=k;while(j<O.length&&O[j]>0)j++;if(j-k<minRun)for(var u=k;u<j;u++)O[u]=0;k=j}else k++}
+  for(k=0;k<O.length;){if(O[k]<=0){j=k;while(j<O.length&&O[j]<=0)j++;if(k>0&&j<O.length&&j-k<=maxGap&&O[k-1]>0&&O[j]>0){for(u=k;u<j;u++)O[u]=Math.exp(Math.log(O[k-1])+(Math.log(O[j])-Math.log(O[k-1]))*(u-k+1)/(j-k+1))}k=j}else k++}
+  // 6) lissage en log (moyenne glissante 5 trames) sur chaque segment voisé
+  var S=O.slice();
+  for(k=0;k<O.length;k++){if(O[k]<=0)continue;var sm=0,cn=0;for(j=Math.max(0,k-1);j<=Math.min(O.length-1,k+1);j++)if(O[j]>0){sm+=Math.log(O[j]);cn++}S[k]=Math.exp(sm/cn)}
+  // amplitude lissée, nulle hors voix
+  var A2=A.slice();for(k=0;k<A.length;k++){var sa=0,ca=0;for(j=Math.max(0,k-3);j<=Math.min(A.length-1,k+3);j++){sa+=A[j];ca++}A2[k]=S[k]>0?sa/ca:0}
+  return {hop:hopN/fs,f:S,a:A2,dur:n/fs};
+}
+
+/* ---------- voix et lecture ---------- */
+var voices=new Map(); // id -> {t,dur,buf,an,local}
+var playing=null,lastId=null,soundOn=false,cur=null,stopFn=null,endT=null; // cur: {id,t0,an,dur}
+function pump(){
+  if(!soundOn||playing)return;
+  var list=[];voices.forEach(function(v,id){if(v.buf)list.push([id,v])});
+  list.sort(function(a,b){return a[1].t-b[1].t});
+  if(!list.length)return;
+  var idx=0;if(lastId)for(var i=0;i<list.length;i++)if(list[i][0]===lastId){idx=(i+1)%list.length;break}
+  play(list[idx][0],list[idx][1]);
+}
+function schedule(a,dest,an,ts){
+  var osc=a.createOscillator();osc.type='sine';var og=a.createGain();og.gain.value=0;osc.connect(og);og.connect(dest);
+  var prev=0;osc.frequency.setValueAtTime(220,ts);og.gain.setValueAtTime(0,ts);
+  for(var i=0;i<an.f.length;i++){
+    var tt=ts+i*an.hop,f=an.f[i];
+    if(f>0){
+      if(!prev){osc.frequency.setValueAtTime(f,tt);og.gain.setValueAtTime(0,tt)} // début de segment : on saute à la note sans glisser
+      else osc.frequency.linearRampToValueAtTime(f,tt); // interpolation exacte entre trames de 10 ms, sans retard
+      og.gain.setTargetAtTime(0.14+0.22*Math.min(1,an.a[i]),tt,0.025);
+    }else if(prev)og.gain.setTargetAtTime(0,tt,0.03); // fin de segment : fondu vers le silence
+    prev=f>0?f:0;
+  }
+  osc.start(ts);osc.stop(ts+an.f.length*an.hop+0.3);
+  return {osc:osc,og:og};
+}
+function play(id,v){
+  var a=ctx();if(stopFn)stopFn();playing=id;
+  var len=v.buf.duration,t0=a.currentTime+0.03; // la voix part tout de suite au relâchement
+  var src=a.createBufferSource();src.buffer=v.buf;
+  var vg=a.createGain();vg.gain.value=1;src.connect(vg);vg.connect(out());src.start(t0);
+  var osc=null,og=null,tmr=[];
+  stopFn=function(){try{src.stop()}catch(x){}try{if(osc)osc.stop()}catch(x){}try{vg.disconnect();if(og)og.disconnect()}catch(x){}tmr.forEach(clearTimeout);btn.classList.remove('pl','sn');playing=null;cur=null;stopFn=null};
+  btn.classList.add('pl');cur={id:id,t0:t0,dur:len};
+  // l'analyse se fait pendant que la voix joue, le sinus est planifié ensuite
+  tmr.push(setTimeout(function(){
+    if(playing!==id)return;
+    var an=v.an||(v.an=analyze(v.buf));
+    var ts=Math.max(t0+len+GAP2,a.currentTime+0.02);
+    var sch=schedule(a,out(),an,ts);osc=sch.osc;og=sch.og;
+    cur.an=an;cur.ts=ts;
+    tmr.push(setTimeout(function(){btn.classList.remove('pl');btn.classList.add('sn')},Math.max(0,(ts-a.currentTime)*1000)));
+    tmr.push(setTimeout(function(){if(stopFn)stopFn()},(ts+len+0.4-a.currentTime)*1000)); // une seule fois, pas de boucle
+  },0));
+}
+function unlock(){ctx();if(soundOn)return;soundOn=true;pump()} // le deblocage iOS (touchend/click, son vide, reprise) est dans zzz-audio.js
+document.addEventListener('pointerdown',unlock);
+ZZA.onReady(function(){unlock()});
+
+function decode(dataUrl){
+  var b64=dataUrl.split(',')[1],bin=atob(b64),u=new Uint8Array(bin.length);
+  for(var i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
+  return new Promise(function(res,rej){
+    var a=ctx(),p=a.decodeAudioData(u.buffer,res,rej);if(p&&p.catch)p.catch(rej);
+  });
+}
+function addVoice(id,t,dataUrl,local){
+  return decode(dataUrl).then(function(buf){
+    var v=voices.get(id)||{t:t};v.t=t;v.buf=buf;v.an=null;v.local=!!local;voices.clear();voices.set(id,v);return v;
+  });
+}
+function fetchAud(id,t){
+  fetch(BASE+'/a/'+id+'.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(s){
+    if(typeof s==='string'&&s.indexOf('data:audio/')===0)return addVoice(id,t,s,false);
+  }).catch(function(){voices.delete(id)});
+}
+var online=null;
+function poll(){
+  return fetch(BASE+'/v.json?orderBy="t"&limitToLast='+MAXV).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){
+    d=d||{};var seen={};
+    for(var id in d){seen[id]=1;var m=d[id];if(!m||!m.t)continue;if(!voices.has(id)){voices.set(id,{t:m.t,buf:null});fetchAud(id,m.t)}}
+    var gone=[];voices.forEach(function(v,id){if(!seen[id]&&!v.local)gone.push(id)});
+    gone.forEach(function(id){voices.delete(id)});
+    online=true;pump();
+  }).catch(function(){online=false}).then(function(){
+  });
+}
+
+
+/* ---------- enregistrement ---------- */
+var canRec=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);
+var starting=false,mr=null,chunks=[],stream=null,rTO=null,cIV=null,rStart=0,recording=false,lastUp=0;
+function blobToUrl(blob){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(String(fr.result))};fr.onerror=rej;fr.readAsDataURL(blob)})}
+function fixMime(u){if(u.indexOf('data:audio/')===0)return u;var p=u.split(',');return 'data:audio/webm;base64,'+p[1]}
+function upload(blob){
+  var now=Date.now();if(now-lastUp<1500)return;lastUp=now;
+  if(!blob||!blob.size)return flash('rien enregistré');
+  if(blob.size>600000)return flash('voix trop lourde, réessaie plus court');
+  blobToUrl(blob).then(function(u){
+    u=fixMime(u);
+    var id='s'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);
+    return addVoice(id,Date.now(),u,true).then(function(v){play(id,v)});
+  }).catch(function(){flash('lecture impossible')});
+}
+function prune(my){
+  fetch(BASE+'/v.json').then(function(r){return r.ok?r.json():null}).then(function(d){
+    if(!d)return;var ids=Object.keys(d);if(ids.length<=MAXV)return;
+    ids.sort(function(a,b){return (d[a].t||0)-(d[b].t||0)});
+    ids.slice(0,ids.length-MAXV).forEach(function(id){if(id===my)return;
+      fetch(BASE+'/v/'+id+'.json',{method:'DELETE'});fetch(BASE+'/a/'+id+'.json',{method:'DELETE'})});
+  }).catch(function(){});
+}
+var micNodes=[],wkOK=false,pcm=[],rec=false,node=null,mstream=null,setupP=null,TRIM=0.08,FADE=0.015;
+var WK="class C extends AudioWorkletProcessor{constructor(){super();this.on=false;this.port.onmessage=e=>{this.on=!!e.data}}process(i){var c=i[0]&&i[0][0];if(c&&this.on)this.port.postMessage(c.slice());return true}}registerProcessor('cap',C)";
+function setupMic(){
+  if(mstream&&mstream.active&&node)return Promise.resolve();
+  if(setupP)return setupP;
+  setupP=navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(function(s){
+    mstream=s;var a=ctx();if(a.state==='suspended')a.resume();
+    var src=a.createMediaStreamSource(s),mute=a.createGain();mute.gain.value=0;mute.connect(a.destination);micNodes=[src,mute];
+    var push=function(d){if(rec)pcm.push(d)};
+    if(a.audioWorklet&&window.AudioWorkletNode){
+      var u=URL.createObjectURL(new Blob([WK],{type:'application/javascript'}));
+      return (wkOK?Promise.resolve():a.audioWorklet.addModule(u).then(function(){wkOK=true})).then(function(){node=new AudioWorkletNode(a,'cap',{numberOfInputs:1,numberOfOutputs:1,channelCount:1,channelCountMode:'explicit'});
+        node.port.onmessage=function(e){push(e.data)};src.connect(node);node.connect(mute)});
+    }
+    node=a.createScriptProcessor(2048,1,1);node.onaudioprocess=function(e){push(new Float32Array(e.inputBuffer.getChannelData(0)))};src.connect(node);node.connect(mute);
+  }).then(function(){setupP=null},function(e){setupP=null;mstream=null;node=null;throw e});
+  return setupP;
+}
+function releaseMic(){try{if(mstream)mstream.getTracks().forEach(function(t){t.stop()})}catch(x){}mstream=null;try{if(node){if(node.port){node.port.postMessage(false);node.port.onmessage=null}node.onaudioprocess=null;node.disconnect()}}catch(x){}node=null;micNodes.forEach(function(n){try{n.disconnect()}catch(x){}});micNodes=[]}
+function startRec(){
+  flushTail();if(starting||recording)return;starting=true;unlock();
+  setupMic().then(function(){
+    starting=false;if(!held)return; // relâché avant que le micro soit prêt (1re autorisation)
+    pcm=[];rStart=Date.now();rec=true;recording=true;if(node&&node.port)node.port.postMessage(true);btn.classList.add('on');
+    rTO=setTimeout(stopRec,VMAX*1000);
+  }).catch(function(){starting=false;held=false;btn.classList.remove('on');lbl.classList.remove('on');flash('micro refusé')});
+}
+function finish(){
+  var a=ctx(),n=0,i,j;pcm.forEach(function(c){n+=c.length});var sr=a.sampleRate,tr=Math.floor(sr*TRIM);
+  if(n-tr<sr*0.15){pcm=[];return flash('rien enregistré')}
+  var N=n-tr,b=a.createBuffer(1,N,sr),d=b.getChannelData(0),k=0,o=0;
+  for(i=0;i<pcm.length;i++){var c=pcm[i];for(j=0;j<c.length;j++){if(k>=tr)d[o++]=c[j];k++}}
+  pcm=[];var f=Math.floor(sr*FADE);for(i=0;i<f&&i<N;i++){var g=i/f;d[i]*=g;d[N-1-i]*=g}
+  var pk=0;for(i=0;i<N;i++){var qa=d[i]<0?-d[i]:d[i];if(qa>pk)pk=qa} // volume : on remonte les voix faibles (micro d'iPhone) jusqu'a ~85 %
+  if(pk>0.0005){var gn=Math.min(8,0.85/pk);if(gn>1.05)for(i=0;i<N;i++)d[i]*=gn}
+  var now=Date.now();if(now-lastUp<500)return;lastUp=now;
+  var id='s'+now.toString(36),v={t:now,buf:b,an:null,local:true};voices.clear();voices.set(id,v);play(id,v);
+}
+var tailT=null,TAIL=200;
+function flushTail(){if(!tailT)return;clearTimeout(tailT);tailT=null;rec=false;if(node&&node.port)node.port.postMessage(false);finish()}
+function stopRec(){
+  if(!recording)return;recording=false;btn.classList.remove('on');clearTimeout(rTO);
+  tailT=setTimeout(flushTail,TAIL); // on garde un petit bout après le relâchement pour ne pas couper la fin // laisse arriver les dernières trames
+}
+var held=false;
+function down(e){e.preventDefault();held=true;btn.classList.add('on');lbl.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}if(!recording)startRec()}
+function up(){if(!held)return;held=false;btn.classList.remove('on');lbl.classList.remove('on');stopRec()}
+if(canRec){btn.addEventListener('pointerdown',down);btn.addEventListener('pointerup',up);btn.addEventListener('pointercancel',up);btn.addEventListener('lostpointercapture',up);
+  window.addEventListener('pointerup',up);window.addEventListener('blur',up);document.addEventListener('visibilitychange',function(){if(document.hidden){up();releaseMic()}});
+  btn.addEventListener('contextmenu',function(e){e.preventDefault()});btn.addEventListener('touchstart',function(e){e.preventDefault()},{passive:false})}
+window.__held=function(v){held=v};
+
+window.__sx={schedule:schedule,analyze:analyze,voices:voices,addVoice:addVoice,upload:upload,play:play,pump:pump,unlock:unlock,
+  state:function(){return {msg:lastMsg,playing:playing,soundOn:soundOn,cur:!!cur,n:voices.size,ac:ZZA.state(),online:online}},
+  prune:prune,poll:poll,ctx:ctx};
+})();
+</script>
+<script>
+/* v160 : module "boite a idees" reutilisable (Catharsis). Rond bleu "?" toujours visible (en bas a droite, aussi pendant la partie, sans declencher de tir ni de mouvement). Ouvre un encart : texte (3-300 car., sans lien) et/ou message VOCAL (15 s max, ~16 kbit/s, micro demande au navigateur). Ecrit un commentaire anonyme dans Firebase /fb (1 par appareil toutes les 30 s, 1 toutes les 3 s au total cote serveur). Lecture reservee a Raphael : page /inbox.html, connexion Google limitee a son compte (regles Firebase). Aucune donnee personnelle : seulement texte, audio, nom du jeu, heure.
+   Pour un autre jeu : changer GAME (2 a 16 car.), garder DB. Il faut que les regles Firebase /fb acceptent les champs m, g, t, a (audio data:audio/..., 100 a 70000 car.) et d (duree 1-30). */
+(function () {
+  const DB = 'https://catharsis-jeu-default-rtdb.firebaseio.com', GAME = 'sinus', MAXS = 15, MAXCH = 68000;
+  const st = document.createElement('style');
+  st.textContent = '#fbBtn{position:fixed;right:6px;bottom:6px;width:34px;height:34px;box-sizing:border-box;z-index:9;font:bold 20px/30px sans-serif;text-align:center;padding:0;background:#1e6fe8;color:#fff;border:2px solid #fff;border-radius:50%;box-shadow:0 1px 5px rgba(0,0,0,.6);touch-action:manipulation;opacity:.92}' +
+    '#fbBox{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.75);display:none;align-items:flex-start;justify-content:center;overflow:auto;padding-top:8px}' +
+    '#fbBox>div{background:#000;color:#fff;border:2px solid #fff;border-radius:4px;padding:12px;width:min(92vw,420px);font-family:sans-serif}' +
+    '#fbBox h2{margin:0 0 6px;font-size:16px}#fbBox p{font-size:12px;color:#ccc;margin:4px 0}' +
+    '#fbBox textarea{box-sizing:border-box;width:100%;height:70px;font-size:15px;background:#111;color:#fff;border:2px solid #fff;border-radius:3px;padding:8px}' +
+    '#fbBox button{padding:10px;font-size:15px;font-weight:bold;background:#000;color:#fff;border:2px solid #fff;border-radius:3px;margin:6px 6px 0 0}#fbBox button.g{background:#14a33a}#fbBox button.r{background:#c0262d}#fbBox .s{font-size:13px;color:#4cff6a;min-height:16px;margin-top:6px}#fbBox audio{width:100%;margin-top:6px}';
+  document.head.appendChild(st);
+  const btn = document.createElement('button'); btn.id = 'fbBtn'; btn.textContent = '?'; btn.title = 'Une idée pour améliorer le jeu ?'; btn.setAttribute('aria-label', 'Une idée pour améliorer le jeu ?'); document.body.appendChild(btn);
+  const box = document.createElement('div'); box.id = 'fbBox';
+  box.innerHTML = '<div><h2>Une idée pour améliorer le jeu ?</h2><p>Écris ou enregistre ton idée (ou ce qui ne va pas). Anonyme : ne dis pas ton nom ni d\'infos personnelles. Pas de liens. 300 caractères max, vocal ' + MAXS + ' s max.</p>' +
+    '<textarea id="fbT" maxlength="300" placeholder="Ton commentaire…"></textarea>' +
+    '<div><button class="r" id="fbRec">🎤 ENREGISTRER UN VOCAL</button></div><div id="fbPrev"></div><div class="s" id="fbS"></div><button class="g" id="fbSend">ENVOYER</button><button id="fbX">FERMER</button></div>';
+  document.body.appendChild(box);
+  const stop = e => e.stopPropagation();
+  for (const el of [btn, box]) for (const ev of ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'keypress']) el.addEventListener(ev, stop);
+  const $ = id => document.getElementById(id), S = m => { $('fbS').textContent = m; };
+  btn.onclick = () => { box.style.display = 'flex'; S(''); };
+  $('fbX').onclick = () => { if (rec) stopRec(); box.style.display = 'none'; };
+  // --- vocal
+  let rec = null, chunks = [], bytes = 0, tmr = null, t0 = 0, audio = null, stream = null;   // audio = { data, d }
+  function stopRec() { try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) { } }
+  $('fbRec').onclick = async () => {
+    if (rec) { stopRec(); return; }
+    if (!navigator.mediaDevices || !window.MediaRecorder) { S('Ton navigateur ne peut pas enregistrer la voix. Écris ton message.'); return; }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'], mt = types.find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (e) { return false; } });
+      rec = new MediaRecorder(stream, Object.assign({ audioBitsPerSecond: 16000 }, mt ? { mimeType: mt } : {})); chunks = []; bytes = 0; audio = null; $('fbPrev').innerHTML = '';
+      rec.ondataavailable = e => { if (e.data && e.data.size) { chunks.push(e.data); bytes += e.data.size; if (bytes * 1.37 > MAXCH - 2000) stopRec(); } };
+      rec.onstop = () => {
+        clearInterval(tmr); try { stream.getTracks().forEach(t => t.stop()); } catch (e) { } const r = rec; rec = null; $('fbRec').textContent = '🎤 RÉENREGISTRER'; const d = Math.max(1, Math.min(30, Math.round((Date.now() - t0) / 1000)));
+        const blob = new Blob(chunks, { type: (r && r.mimeType) || 'audio/webm' }); const fr = new FileReader();
+        fr.onload = () => { const data = String(fr.result); if (data.length < 100 || data.length > MAXCH || data.indexOf('data:audio/') !== 0) { S('Vocal trop long ou vide. Réessaie plus court.'); return; } audio = { data, d }; const a = document.createElement('audio'); a.controls = true; a.src = data; $('fbPrev').innerHTML = ''; $('fbPrev').appendChild(a); S('Vocal prêt (' + d + ' s). Tu peux l\'écouter puis ENVOYER.'); };
+        fr.readAsDataURL(blob);
+      };
+      t0 = Date.now(); rec.start(500); $('fbRec').textContent = '⏹ ARRÊTER (' + MAXS + ' s max)';
+      tmr = setInterval(() => { const s = Math.round((Date.now() - t0) / 1000); S('Enregistrement… ' + s + ' s'); if (s >= MAXS) stopRec(); }, 300);
+    } catch (e) { rec = null; S('Micro refusé ou indisponible. Autorise le micro, ou écris ton message.'); }
+  };
+  let busy = false;
+  $('fbSend').onclick = async () => {
+    if (busy || rec) { if (rec) S('Arrête d\'abord l\'enregistrement.'); return; } const t = $('fbT').value.trim();
+    if (!audio && t.length < 3) { S('Écris au moins quelques mots, ou enregistre un vocal.'); return; }
+    if (t && /(https?:|www\.)/i.test(t)) { S('Pas de liens, merci.'); return; }
+    let last = 0; try { last = +localStorage.getItem('fbLast') || 0; } catch (e) { }
+    if (Date.now() - last < 30000) { S('Attends un peu avant de renvoyer un commentaire.'); return; }
+    busy = true; S('Envoi…');
+    try {
+      const id = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), body = { fl: { '.sv': 'timestamp' } }, o = { m: (t.length >= 3 ? t : '(message vocal)').slice(0, 300), g: GAME, t: { '.sv': 'timestamp' } };
+      if (audio) { o.a = audio.data; o.d = audio.d; } body['fb/' + id] = o;
+      const r = await fetch(DB + '/.json', { method: 'PATCH', body: JSON.stringify(body) });
+      if (!r.ok) throw 0; try { localStorage.setItem('fbLast', String(Date.now())); } catch (e) { }
+      $('fbT').value = ''; audio = null; $('fbPrev').innerHTML = ''; $('fbRec').textContent = '🎤 ENREGISTRER UN VOCAL'; S('Merci ! Ton commentaire est envoyé.');
+    } catch (e) { S('Pas envoyé (réseau ou trop de messages en même temps). Réessaie dans un instant.'); }
+    busy = false;
+  };
+  setInterval(() => { btn.style.display = box.style.display !== 'flex' ? 'block' : 'none'; }, 300);
+})();
+
+</script>
+</body>
+</html>
