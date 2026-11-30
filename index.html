@@ -26,7 +26,7 @@ var VMAX=10, GAP2=0.5, MAXV=8, HOP=0.01, GAPS=1.5;
 var btn=document.getElementById('rec'),lbl=document.getElementById('lbl'),lastMsg='';
 function flash(m){lastMsg=m;try{console.log(m)}catch(x){}}
 var AC=window.AudioContext||window.webkitAudioContext,ac=null;
-function ctx(){if(!ac)ac=new AC();if(ac.state==='suspended')ac.resume();return ac}
+function ctx(){if(!ac)ac=new AC();if(ac.state!=='running'&&ac.state!=='closed'){try{var p=ac.resume();if(p&&p.catch)p.catch(function(){})}catch(x){}}return ac}
 
 /* ---------- détection de hauteur (autocorrélation normalisée) ---------- */
 // retourne {hop, f:[Hz ou 0], a:[amplitude 0..1]}
@@ -131,7 +131,7 @@ function play(id,v){
   },0));
 }
 function unlock(){
-  if(soundOn)return;soundOn=true;ctx();
+  ctx();if(soundOn)return;soundOn=true;
   pump();
 }
 document.addEventListener('pointerdown',unlock);
@@ -189,30 +189,30 @@ function prune(my){
       fetch(BASE+'/v/'+id+'.json',{method:'DELETE'});fetch(BASE+'/a/'+id+'.json',{method:'DELETE'})});
   }).catch(function(){});
 }
-var pcm=[],rec=false,node=null,mstream=null,setupP=null,TRIM=0.08,FADE=0.015;
-var WK="class C extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice());return true}}registerProcessor('cap',C)";
+var micNodes=[],wkOK=false,pcm=[],rec=false,node=null,mstream=null,setupP=null,TRIM=0.08,FADE=0.015;
+var WK="class C extends AudioWorkletProcessor{constructor(){super();this.on=false;this.port.onmessage=e=>{this.on=!!e.data}}process(i){var c=i[0]&&i[0][0];if(c&&this.on)this.port.postMessage(c.slice());return true}}registerProcessor('cap',C)";
 function setupMic(){
   if(mstream&&mstream.active&&node)return Promise.resolve();
   if(setupP)return setupP;
   setupP=navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(function(s){
     mstream=s;var a=ctx();if(a.state==='suspended')a.resume();
-    var src=a.createMediaStreamSource(s),mute=a.createGain();mute.gain.value=0;mute.connect(a.destination);
+    var src=a.createMediaStreamSource(s),mute=a.createGain();mute.gain.value=0;mute.connect(a.destination);micNodes=[src,mute];
     var push=function(d){if(rec)pcm.push(d)};
     if(a.audioWorklet&&window.AudioWorkletNode){
       var u=URL.createObjectURL(new Blob([WK],{type:'application/javascript'}));
-      return a.audioWorklet.addModule(u).then(function(){node=new AudioWorkletNode(a,'cap',{numberOfInputs:1,numberOfOutputs:1,channelCount:1,channelCountMode:'explicit'});
+      return (wkOK?Promise.resolve():a.audioWorklet.addModule(u).then(function(){wkOK=true})).then(function(){node=new AudioWorkletNode(a,'cap',{numberOfInputs:1,numberOfOutputs:1,channelCount:1,channelCountMode:'explicit'});
         node.port.onmessage=function(e){push(e.data)};src.connect(node);node.connect(mute)});
     }
     node=a.createScriptProcessor(2048,1,1);node.onaudioprocess=function(e){push(new Float32Array(e.inputBuffer.getChannelData(0)))};src.connect(node);node.connect(mute);
   }).then(function(){setupP=null},function(e){setupP=null;mstream=null;node=null;throw e});
   return setupP;
 }
-function releaseMic(){try{if(mstream)mstream.getTracks().forEach(function(t){t.stop()})}catch(x){}mstream=null;try{if(node)node.disconnect()}catch(x){}node=null}
+function releaseMic(){try{if(mstream)mstream.getTracks().forEach(function(t){t.stop()})}catch(x){}mstream=null;try{if(node){if(node.port){node.port.postMessage(false);node.port.onmessage=null}node.onaudioprocess=null;node.disconnect()}}catch(x){}node=null;micNodes.forEach(function(n){try{n.disconnect()}catch(x){}});micNodes=[]}
 function startRec(){
   if(starting||recording)return;starting=true;unlock();
   setupMic().then(function(){
     starting=false;if(!held)return; // relâché avant que le micro soit prêt (1re autorisation)
-    pcm=[];rStart=Date.now();rec=true;recording=true;btn.classList.add('on');
+    pcm=[];rStart=Date.now();rec=true;recording=true;if(node&&node.port)node.port.postMessage(true);btn.classList.add('on');
     rTO=setTimeout(stopRec,VMAX*1000);
   }).catch(function(){starting=false;held=false;btn.classList.remove('on');lbl.classList.remove('on');flash('micro refusé')});
 }
@@ -227,7 +227,7 @@ function finish(){
 }
 function stopRec(){
   if(!recording)return;recording=false;btn.classList.remove('on');clearTimeout(rTO);
-  setTimeout(function(){rec=false;finish()},40); // laisse arriver les dernières trames
+  setTimeout(function(){rec=false;if(node&&node.port)node.port.postMessage(false);finish()},40); // laisse arriver les dernières trames
 }
 var held=false;
 function down(e){e.preventDefault();held=true;btn.classList.add('on');lbl.classList.add('on');try{btn.setPointerCapture(e.pointerId)}catch(x){}if(!recording)startRec()}
